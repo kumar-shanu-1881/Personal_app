@@ -55,7 +55,7 @@ st.markdown(
 )
 
 
-def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 960) -> np.ndarray:
+def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 480) -> np.ndarray:
     """Downscale oversized frames before caching to stay within cloud memory limits."""
     h, w = frame_bgr.shape[:2]
     largest = max(h, w)
@@ -67,6 +67,15 @@ def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 960) -> np.ndarray:
         (max(1, round(w * scale)), max(1, round(h * scale))),
         interpolation=cv2.INTER_AREA,
     )
+
+
+def _encode_preview_jpeg(frame_bgr: np.ndarray, max_dim: int = 400) -> bytes:
+    """Encode a compact RGB JPEG thumbnail to keep Streamlit cache memory tiny."""
+    thumb = _resize_max_dim(frame_bgr, max_dim=max_dim)
+    rgb = cv2.cvtColor(thumb, cv2.COLOR_BGR2RGB)
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
 
 
 def _decode_gif_frames(gif_bytes: bytes, max_frames: int) -> tuple[list[np.ndarray], float, int]:
@@ -129,11 +138,15 @@ def _decode_video_frames(
         frames: list[np.ndarray] = []
         idx = 0
         while len(frames) < max_frames:
+            if idx % step != 0:
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
             ok, frame = cap.read()
             if not ok:
                 break
-            if idx % step == 0:
-                frames.append(_resize_max_dim(frame))
+            frames.append(_resize_max_dim(frame))
             idx += 1
 
         if not frames:
@@ -163,7 +176,7 @@ def _decode_image_frame(image_bytes: bytes) -> list[np.ndarray]:
         return [_resize_max_dim(img)]
 
 
-@st.cache_data(show_spinner=False, max_entries=8)
+@st.cache_data(show_spinner=False, max_entries=2)
 def process_media_to_ascii(
     source_key: str,
     media_bytes: bytes | None,
@@ -179,7 +192,7 @@ def process_media_to_ascii(
     speed: float,
     max_frames: int,
     target_fps_cap: float,
-) -> tuple[list[AsciiFrame], list[np.ndarray], float, int]:
+) -> tuple[list[AsciiFrame], list[bytes], float, int]:
     """Load media and convert all sampled frames to AsciiFrame objects."""
     palette = build_palette(chars, invert=invert)
 
@@ -199,6 +212,7 @@ def process_media_to_ascii(
 
     levels: list[np.ndarray] = []
     ascii_frames: list[AsciiFrame] = []
+    preview_jpegs: list[bytes] = []
     for bgr in raw_frames:
         ascii_frames.append(
             render_ascii_frame(
@@ -212,9 +226,10 @@ def process_media_to_ascii(
                 color=color,
             )
         )
+        preview_jpegs.append(_encode_preview_jpeg(bgr))
 
     playback_fps = max(0.5, base_fps * speed)
-    return ascii_frames, raw_frames, playback_fps, total_src
+    return ascii_frames, preview_jpegs, playback_fps, total_src
 
 
 def main() -> None:
@@ -254,7 +269,7 @@ def main() -> None:
         st.divider()
         st.header("Playback & Limits")
         speed = st.slider("Speed multiplier", min_value=0.25, max_value=3.0, value=1.0, step=0.05)
-        max_frames = st.slider("Max sampled frames", min_value=24, max_value=360, value=150, step=12)
+        max_frames = st.slider("Max sampled frames", min_value=24, max_value=360, value=120, step=12)
         target_fps_cap = st.slider("FPS cap", min_value=5, max_value=30, value=15, step=1)
 
     # Keep input selection and file uploader directly on the main page so results appear immediately below.
@@ -308,7 +323,7 @@ def main() -> None:
 
     try:
         with st.spinner(f"Rendering {source_label} to ASCII..."):
-            ascii_frames, raw_frames, playback_fps, total_src = process_media_to_ascii(
+            ascii_frames, preview_jpegs, playback_fps, total_src = process_media_to_ascii(
                 source_key=source_key,
                 media_bytes=media_bytes,
                 suffix=suffix,
@@ -344,7 +359,7 @@ def main() -> None:
                 left_col, right_col = st.columns([1, 2])
                 with left_col:
                     st.subheader("Original")
-                    st.image(cv2.cvtColor(raw_frames[0], cv2.COLOR_BGR2RGB), use_container_width=True)
+                    st.image(preview_jpegs[0], use_container_width=True)
                 with right_col:
                     st.subheader("ASCII Render")
                     st.markdown(frame_to_html(first, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
@@ -365,7 +380,7 @@ def main() -> None:
         with tab_inspect:
             frame_idx = st.slider("Select frame", min_value=0, max_value=len(ascii_frames) - 1, value=0)
             selected_ascii = ascii_frames[frame_idx]
-            selected_bgr = raw_frames[frame_idx]
+            selected_preview = preview_jpegs[frame_idx]
             font_px = st.slider("Preview font size (px)", min_value=5, max_value=16, value=8, step=1)
             show_original = st.checkbox("Show original frame side-by-side", value=True)
 
@@ -373,7 +388,7 @@ def main() -> None:
                 left_col, right_col = st.columns([1, 2])
                 with left_col:
                     st.subheader("Original")
-                    st.image(cv2.cvtColor(selected_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
+                    st.image(selected_preview, use_container_width=True)
                 with right_col:
                     st.subheader("ASCII Render")
                     st.markdown(frame_to_html(selected_ascii, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
