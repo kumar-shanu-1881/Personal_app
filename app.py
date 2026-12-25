@@ -26,6 +26,7 @@ from ascii_engine import (
     frames_to_canvas_payload,
     generate_demo_frames,
     render_ascii_frame,
+    wrap_standalone_html,
 )
 
 st.set_page_config(
@@ -55,8 +56,8 @@ st.markdown(
 )
 
 
-def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 480) -> np.ndarray:
-    """Downscale oversized frames before caching to stay within cloud memory limits."""
+def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 360) -> np.ndarray:
+    """Downscale oversized frames before caching to stay fast and memory-light."""
     h, w = frame_bgr.shape[:2]
     largest = max(h, w)
     if largest <= max_dim:
@@ -69,13 +70,15 @@ def _resize_max_dim(frame_bgr: np.ndarray, max_dim: int = 480) -> np.ndarray:
     )
 
 
-def _encode_preview_jpeg(frame_bgr: np.ndarray, max_dim: int = 400) -> bytes:
-    """Encode a compact RGB JPEG thumbnail to keep Streamlit cache memory tiny."""
-    thumb = _resize_max_dim(frame_bgr, max_dim=max_dim)
-    rgb = cv2.cvtColor(thumb, cv2.COLOR_BGR2RGB)
-    buf = io.BytesIO()
-    Image.fromarray(rgb).save(buf, format="JPEG", quality=80)
-    return buf.getvalue()
+def _encode_preview_jpeg(frame_bgr: np.ndarray) -> bytes:
+    """Encode a fast JPEG thumbnail via OpenCV for the Frame Inspector tab."""
+    ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    if ok:
+        return buf.tobytes()
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    bio = io.BytesIO()
+    Image.fromarray(rgb).save(bio, format="JPEG", quality=75)
+    return bio.getvalue()
 
 
 def _decode_gif_frames(gif_bytes: bytes, max_frames: int) -> tuple[list[np.ndarray], float, int]:
@@ -176,12 +179,30 @@ def _decode_image_frame(image_bytes: bytes) -> list[np.ndarray]:
         return [_resize_max_dim(img)]
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
-def process_media_to_ascii(
+@st.cache_data(show_spinner=False, max_entries=1)
+def decode_media_cached(
     source_key: str,
-    media_bytes: bytes | None,
+    _media_bytes: bytes | None,
     suffix: str,
     is_image: bool,
+    max_frames: int,
+    target_fps_cap: float,
+) -> tuple[list[np.ndarray], float, int]:
+    """Decode & cache compact source frames separately so style tweaks don't re-decode video."""
+    if source_key == "demo":
+        raw_frames, base_fps = generate_demo_frames(num_frames=min(max_frames, 72))
+        return raw_frames, base_fps, len(raw_frames)
+    if is_image:
+        assert _media_bytes is not None
+        return _decode_image_frame(_media_bytes), 1.0, 1
+    assert _media_bytes is not None
+    return _decode_video_frames(_media_bytes, suffix=suffix, max_frames=max_frames, target_fps_cap=target_fps_cap)
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def render_ascii_cached(
+    source_key: str,
+    _raw_frames: list[np.ndarray],
     width: int,
     max_height: int | None,
     aspect: float,
@@ -189,47 +210,25 @@ def process_media_to_ascii(
     invert: bool,
     fill: bool,
     color: bool,
-    speed: float,
     max_frames: int,
     target_fps_cap: float,
-) -> tuple[list[AsciiFrame], list[bytes], float, int]:
-    """Load media and convert all sampled frames to AsciiFrame objects."""
+) -> list[AsciiFrame]:
+    """Convert decoded BGR frames into AsciiFrame objects."""
     palette = build_palette(chars, invert=invert)
-
-    if source_key == "demo":
-        raw_frames, base_fps = generate_demo_frames(num_frames=min(max_frames, 72))
-        total_src = len(raw_frames)
-    elif is_image:
-        assert media_bytes is not None
-        raw_frames = _decode_image_frame(media_bytes)
-        base_fps = 1.0
-        total_src = 1
-    else:
-        assert media_bytes is not None
-        raw_frames, base_fps, total_src = _decode_video_frames(
-            media_bytes, suffix=suffix, max_frames=max_frames, target_fps_cap=target_fps_cap
-        )
-
     levels: list[np.ndarray] = []
-    ascii_frames: list[AsciiFrame] = []
-    preview_jpegs: list[bytes] = []
-    for bgr in raw_frames:
-        ascii_frames.append(
-            render_ascii_frame(
-                bgr,
-                palette=palette,
-                width=width,
-                max_height=max_height,
-                aspect=aspect,
-                levels=levels,
-                fill=fill,
-                color=color,
-            )
+    return [
+        render_ascii_frame(
+            bgr,
+            palette=palette,
+            width=width,
+            max_height=max_height,
+            aspect=aspect,
+            levels=levels,
+            fill=fill,
+            color=color,
         )
-        preview_jpegs.append(_encode_preview_jpeg(bgr))
-
-    playback_fps = max(0.5, base_fps * speed)
-    return ascii_frames, preview_jpegs, playback_fps, total_src
+        for bgr in _raw_frames
+    ]
 
 
 def main() -> None:
@@ -322,12 +321,18 @@ def main() -> None:
         return
 
     try:
-        with st.spinner(f"Rendering {source_label} to ASCII..."):
-            ascii_frames, preview_jpegs, playback_fps, total_src = process_media_to_ascii(
+        with st.spinner(f"Decoding & rendering {source_label}..."):
+            raw_frames, base_fps, total_src = decode_media_cached(
                 source_key=source_key,
-                media_bytes=media_bytes,
+                _media_bytes=media_bytes,
                 suffix=suffix,
                 is_image=is_image,
+                max_frames=max_frames,
+                target_fps_cap=target_fps_cap,
+            )
+            ascii_frames = render_ascii_cached(
+                source_key=source_key,
+                _raw_frames=raw_frames,
                 width=width,
                 max_height=max_height,
                 aspect=aspect,
@@ -335,7 +340,6 @@ def main() -> None:
                 invert=invert,
                 fill=fill,
                 color=color,
-                speed=speed,
                 max_frames=max_frames,
                 target_fps_cap=target_fps_cap,
             )
@@ -343,12 +347,15 @@ def main() -> None:
         st.error(f"Could not process `{source_label}`: {exc}")
         return
 
+    playback_fps = max(0.5, base_fps * speed)
     first = ascii_frames[0]
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Grid Size", f"{first.cols} × {first.rows}")
     m2.metric("Rendered Frames", f"{len(ascii_frames)}" + (f" / {total_src}" if total_src > len(ascii_frames) else ""))
     m3.metric("Playback Rate", f"{playback_fps:.1f} FPS" if len(ascii_frames) > 1 else "Static Image")
     m4.metric("Color Mode", "24-bit RGB" if color else "Monochrome")
+
+    player_html: str | None = None
 
     if len(ascii_frames) == 1:
         tab_result, tab_export = st.tabs(["ASCII Result", "Export & Download"])
@@ -359,7 +366,7 @@ def main() -> None:
                 left_col, right_col = st.columns([1, 2])
                 with left_col:
                     st.subheader("Original")
-                    st.image(preview_jpegs[0], use_container_width=True)
+                    st.image(_encode_preview_jpeg(raw_frames[0]), use_container_width=True)
                 with right_col:
                     st.subheader("ASCII Render")
                     st.markdown(frame_to_html(first, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
@@ -380,7 +387,6 @@ def main() -> None:
         with tab_inspect:
             frame_idx = st.slider("Select frame", min_value=0, max_value=len(ascii_frames) - 1, value=0)
             selected_ascii = ascii_frames[frame_idx]
-            selected_preview = preview_jpegs[frame_idx]
             font_px = st.slider("Preview font size (px)", min_value=5, max_value=16, value=8, step=1)
             show_original = st.checkbox("Show original frame side-by-side", value=True)
 
@@ -388,7 +394,7 @@ def main() -> None:
                 left_col, right_col = st.columns([1, 2])
                 with left_col:
                     st.subheader("Original")
-                    st.image(selected_preview, use_container_width=True)
+                    st.image(_encode_preview_jpeg(raw_frames[frame_idx]), use_container_width=True)
                 with right_col:
                     st.subheader("ASCII Render")
                     st.markdown(frame_to_html(selected_ascii, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
@@ -411,8 +417,10 @@ def main() -> None:
                 use_container_width=True,
             )
 
-            standalone_payload = frames_to_canvas_payload(ascii_frames, fps=playback_fps, invert=invert, aspect=aspect)
-            standalone_html = build_canvas_player_html(standalone_payload, height_px=640, standalone=True)
+            if player_html is None:
+                payload = frames_to_canvas_payload(ascii_frames, fps=playback_fps, invert=invert, aspect=aspect)
+                player_html = build_canvas_player_html(payload, height_px=640, standalone=False)
+            standalone_html = wrap_standalone_html(player_html, invert=invert)
             st.download_button(
                 label="Download Standalone .HTML Player",
                 data=standalone_html.encode("utf-8"),

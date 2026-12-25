@@ -16,6 +16,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 DEFAULT_CHARS = " .:;i!+*oxOX#%MW@"
 
+_ARANGE_256 = np.arange(256, dtype=np.float64)
+_GAMMA_07_LUT = np.rint(255 * (_ARANGE_256 / 255.0) ** 0.7).astype(np.uint8)
+
 CHAR_PRESETS: dict[str, str] = {
     "Classic (Default)": DEFAULT_CHARS,
     "Detailed": " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$",
@@ -55,12 +58,13 @@ def validate_chars(chars: str) -> str:
 
 
 def build_palette(chars: str, invert: bool = False) -> np.ndarray:
-    """Build a 256-entry uint8 ASCII lookup table from dark to bright."""
-    # Note: allow Unicode block presets too if user picks them, fall back cleanly
+    """Build a 256-entry lookup table from dark to bright (uint8 for ASCII, U1 for Unicode)."""
     if len(chars) < 2:
         raise ValueError("Character palette must contain at least 2 characters.")
     ramp = chars[::-1] if invert else chars
     indices = np.linspace(0, len(ramp) - 1, 256).round().astype(int)
+    if ramp.isascii():
+        return np.frombuffer(ramp.encode("ascii"), dtype=np.uint8)[indices]
     return np.array(list(ramp), dtype="U1")[indices]
 
 
@@ -115,16 +119,20 @@ def render_ascii_frame(
 
     blur = cv2.GaussianBlur(gray, (5, 5), 1.0)
     sharp = cv2.addWeighted(gray, 1.75, blur, -0.75, 0)
-    tone = np.clip((np.arange(256) - low) / (high - low), 0, 1)
+    tone = np.clip((_ARANGE_256 - low) / (high - low), 0, 1)
     mapped_gray = np.rint(255 * (tone ** 0.85)).astype(np.uint8)[sharp]
 
     glyphs = palette[mapped_gray]
-    lines = ["".join(row.tolist()) for row in glyphs]
+    cols = size[0]
+    if glyphs.dtype == np.uint8:
+        flat = glyphs.tobytes().decode("ascii")
+        lines = [flat[i : i + cols] for i in range(0, len(flat), cols)]
+    else:
+        lines = ["".join(row.tolist()) for row in glyphs]
 
     rgb_out: np.ndarray | None = None
     if color:
-        gamma_lut = np.rint(255 * (np.arange(256) / 255.0) ** 0.7).astype(np.uint8)
-        bgr_boosted = cv2.LUT(small, gamma_lut)
+        bgr_boosted = cv2.LUT(small, _GAMMA_07_LUT)
         rgb_out = cv2.cvtColor(bgr_boosted, cv2.COLOR_BGR2RGB)
 
     return AsciiFrame(lines=lines, rgb=rgb_out)
@@ -328,13 +336,18 @@ def build_canvas_player_html(payload: dict, height_px: int = 560, standalone: bo
       }}
     }} else {{
       let p = 0;
+      let pr = -1, pg = -1, pb = -1;
       for (let r = 0; r < data.rows; r++) {{
         const line = frame.t[r];
         const y = r * cellH;
         for (let c = 0; c < line.length; c++) {{
           const ch = line[c];
           if (ch !== " ") {{
-            ctx.fillStyle = "rgb(" + rgb[p] + "," + rgb[p + 1] + "," + rgb[p + 2] + ")";
+            const cr = rgb[p], cg = rgb[p + 1], cb = rgb[p + 2];
+            if (cr !== pr || cg !== pg || cb !== pb) {{
+              ctx.fillStyle = "rgb(" + cr + "," + cg + "," + cb + ")";
+              pr = cr; pg = cg; pb = cb;
+            }}
             ctx.fillText(ch, c * cellW, y);
           }}
           p += 3;
@@ -404,6 +417,19 @@ def build_canvas_player_html(payload: dict, height_px: int = 560, standalone: bo
 }})();
 </script>
 {wrapper_close}"""
+
+
+def wrap_standalone_html(player_html: str, invert: bool = False) -> str:
+    """Wrap an embedded player snippet as a standalone downloadable HTML document."""
+    bg = "#f8fafc" if invert else "#0b0f17"
+    text_col = "#0f172a" if invert else "#e5e7eb"
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>ASCII Video Player</title></head><body style='margin:0;padding:16px;"
+        f"background:{bg};color:{text_col};font-family:system-ui,-apple-system,sans-serif;'>"
+        f"{player_html}</body></html>"
+    )
 
 
 def export_ascii_gif(
