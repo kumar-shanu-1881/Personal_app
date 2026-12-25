@@ -1,0 +1,364 @@
+"""Streamlit web application for converting videos and images into colored ASCII art."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import streamlit as st
+import streamlit.components.v1 as components
+
+from ascii_engine import (
+    CHAR_PRESETS,
+    DEFAULT_CHARS,
+    AsciiFrame,
+    build_canvas_player_html,
+    build_palette,
+    export_ascii_gif,
+    frame_to_html,
+    frames_to_canvas_payload,
+    generate_demo_frames,
+    render_ascii_frame,
+)
+
+st.set_page_config(
+    page_title="ASCII Video Studio",
+    page_icon="🎞️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+      .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+      .ascii-badge {
+        display: inline-block;
+        padding: 0.2rem 0.6rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: rgba(37, 99, 235, 0.16);
+        color: #60a5fa;
+        border: 1px solid rgba(96, 165, 250, 0.35);
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def _decode_video_frames(
+    video_bytes: bytes,
+    suffix: str,
+    max_frames: int,
+    target_fps_cap: float,
+) -> tuple[list[np.ndarray], float, int]:
+    """Decode video bytes into sampled BGR frames, effective FPS, and total source frames."""
+    tmp_path = ""
+    cap = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(video_bytes)
+            tmp_path = tmp.name
+
+        cap = cv2.VideoCapture(tmp_path)
+        if not cap.isOpened():
+            raise ValueError("Could not open the uploaded video. Try MP4, WebM, MOV, AVI, or GIF.")
+
+        src_fps = cap.get(cv2.CAP_PROP_FPS)
+        if not math.isfinite(src_fps) or src_fps <= 0:
+            src_fps = 24.0
+
+        total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+        # Sample frames to stay within target_fps_cap and max_frames for cloud efficiency
+        step = max(1, int(round(src_fps / target_fps_cap))) if src_fps > target_fps_cap else 1
+        effective_fps = src_fps / step
+
+        frames: list[np.ndarray] = []
+        idx = 0
+        while len(frames) < max_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx % step == 0:
+                # Downscale very large 4K/1080p frames before caching to save memory
+                h, w = frame.shape[:2]
+                if w > 960:
+                    scale = 960 / w
+                    frame = cv2.resize(frame, (960, max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+                frames.append(frame)
+            idx += 1
+
+        if not frames:
+            raise ValueError("No readable video frames found.")
+
+        return frames, effective_fps, max(total_est, idx)
+    finally:
+        if cap is not None:
+            cap.release()
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _decode_image_frame(image_bytes: bytes) -> list[np.ndarray]:
+    """Decode uploaded image bytes into a single-element list of BGR frames."""
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("Could not decode the uploaded image.")
+    return [img]
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def process_media_to_ascii(
+    source_key: str,
+    media_bytes: bytes | None,
+    suffix: str,
+    is_image: bool,
+    width: int,
+    max_height: int | None,
+    aspect: float,
+    chars: str,
+    invert: bool,
+    fill: bool,
+    color: bool,
+    speed: float,
+    max_frames: int,
+    target_fps_cap: float,
+) -> tuple[list[AsciiFrame], list[np.ndarray], float, int]:
+    """Load media and convert all sampled frames to AsciiFrame objects."""
+    palette = build_palette(chars, invert=invert)
+
+    if source_key == "demo":
+        raw_frames, base_fps = generate_demo_frames(num_frames=min(max_frames, 72))
+        total_src = len(raw_frames)
+    elif is_image:
+        assert media_bytes is not None
+        raw_frames = _decode_image_frame(media_bytes)
+        base_fps = 1.0
+        total_src = 1
+    else:
+        assert media_bytes is not None
+        raw_frames, base_fps, total_src = _decode_video_frames(
+            media_bytes, suffix=suffix, max_frames=max_frames, target_fps_cap=target_fps_cap
+        )
+
+    levels: list[np.ndarray] = []
+    ascii_frames: list[AsciiFrame] = []
+    for bgr in raw_frames:
+        ascii_frames.append(
+            render_ascii_frame(
+                bgr,
+                palette=palette,
+                width=width,
+                max_height=max_height,
+                aspect=aspect,
+                levels=levels,
+                fill=fill,
+                color=color,
+            )
+        )
+
+    playback_fps = max(0.5, base_fps * speed)
+    return ascii_frames, raw_frames, playback_fps, total_src
+
+
+def main() -> None:
+    st.markdown('<span class="ascii-badge">STREAMLIT + OPENCV ASCII ENGINE</span>', unsafe_allow_html=True)
+    st.title("ASCII Video & Image Studio")
+    st.caption(
+        "Convert videos, GIFs, and images into real-time RGB or monochrome ASCII art "
+        "with temporal anti-flicker smoothing and unsharp edge enhancement."
+    )
+
+    local_video = Path(__file__).resolve().with_name("video.mp4")
+
+    with st.sidebar:
+        st.header("1. Media Source")
+        source_options = ["Built-in Demo Animation", "Upload Video / GIF", "Upload Image"]
+        if local_video.is_file():
+            source_options.insert(1, "Local video.mp4")
+
+        source_choice = st.radio("Choose input", source_options, index=0)
+
+        media_bytes: bytes | None = None
+        suffix = ".mp4"
+        is_image = False
+        source_key = "demo"
+
+        if source_choice == "Local video.mp4":
+            media_bytes = local_video.read_bytes()
+            source_key = f"local:{hashlib.sha256(media_bytes).hexdigest()[:16]}"
+        elif source_choice == "Upload Video / GIF":
+            uploaded = st.file_uploader(
+                "Upload a video or GIF",
+                type=["mp4", "mov", "avi", "webm", "mkv", "gif"],
+            )
+            if uploaded is not None:
+                media_bytes = uploaded.getvalue()
+                suffix = Path(uploaded.name).suffix or ".mp4"
+                source_key = f"vid:{hashlib.sha256(media_bytes).hexdigest()[:16]}"
+        elif source_choice == "Upload Image":
+            is_image = True
+            uploaded_img = st.file_uploader(
+                "Upload an image",
+                type=["png", "jpg", "jpeg", "webp", "bmp"],
+            )
+            if uploaded_img is not None:
+                media_bytes = uploaded_img.getvalue()
+                suffix = Path(uploaded_img.name).suffix or ".png"
+                source_key = f"img:{hashlib.sha256(media_bytes).hexdigest()[:16]}"
+
+        st.divider()
+        st.header("2. ASCII Style")
+        width = st.slider("Columns (width)", min_value=24, max_value=180, value=96, step=4)
+        aspect = st.slider("Cell aspect ratio (height / width)", min_value=1.0, max_value=3.0, value=2.0, step=0.1)
+
+        preset_name = st.selectbox("Character palette preset", list(CHAR_PRESETS.keys()) + ["Custom"])
+        if preset_name == "Custom":
+            chars = st.text_input("Characters (dark to bright)", value=DEFAULT_CHARS)
+        else:
+            chars = CHAR_PRESETS[preset_name]
+            st.code(chars, language=None)
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            color = st.toggle("RGB Color", value=True)
+            invert = st.toggle("Invert (Light BG)", value=False)
+        with col_b:
+            fill = st.toggle("Crop to Fill", value=False)
+
+        max_height: int | None = None
+        if fill:
+            max_height = st.slider("Target rows", min_value=16, max_value=90, value=36, step=2)
+
+        st.divider()
+        st.header("3. Playback & Limits")
+        speed = st.slider("Speed multiplier", min_value=0.25, max_value=3.0, value=1.0, step=0.05)
+        max_frames = st.slider("Max sampled frames", min_value=24, max_value=360, value=150, step=12)
+        target_fps_cap = st.slider("FPS cap", min_value=5, max_value=30, value=15, step=1)
+
+    if source_choice in ("Upload Video / GIF", "Upload Image") and media_bytes is None:
+        st.info("Upload a file in the sidebar to begin, or switch to **Built-in Demo Animation** to preview immediately.")
+        return
+
+    if len(chars) < 2:
+        st.error("Character palette must contain at least 2 characters.")
+        return
+
+    try:
+        with st.spinner("Rendering ASCII frames..."):
+            ascii_frames, raw_frames, playback_fps, total_src = process_media_to_ascii(
+                source_key=source_key,
+                media_bytes=media_bytes,
+                suffix=suffix,
+                is_image=is_image,
+                width=width,
+                max_height=max_height,
+                aspect=aspect,
+                chars=chars,
+                invert=invert,
+                fill=fill,
+                color=color,
+                speed=speed,
+                max_frames=max_frames,
+                target_fps_cap=target_fps_cap,
+            )
+    except Exception as exc:
+        st.error(f"Processing failed: {exc}")
+        return
+
+    first = ascii_frames[0]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Grid Size", f"{first.cols} × {first.rows}")
+    m2.metric("Rendered Frames", f"{len(ascii_frames)}" + (f" / {total_src}" if total_src > len(ascii_frames) else ""))
+    m3.metric("Playback Rate", f"{playback_fps:.1f} FPS" if not is_image else "Static Image")
+    m4.metric("Color Mode", "24-bit RGB" if color else "Monochrome")
+
+    tab_player, tab_inspect, tab_export = st.tabs(["Interactive Player", "Frame Inspector", "Export & Download"])
+
+    with tab_player:
+        payload = frames_to_canvas_payload(ascii_frames, fps=playback_fps, invert=invert, aspect=aspect)
+        # Estimate comfortable iframe height based on canvas proportions
+        est_height = min(760, max(380, int(first.rows * 8 * aspect * 0.75) + 120))
+        player_html = build_canvas_player_html(payload, height_px=est_height, standalone=False)
+        components.html(player_html, height=est_height, scrolling=False)
+
+    with tab_inspect:
+        if len(ascii_frames) > 1:
+            frame_idx = st.slider("Select frame", min_value=0, max_value=len(ascii_frames) - 1, value=0)
+        else:
+            frame_idx = 0
+
+        selected_ascii = ascii_frames[frame_idx]
+        selected_bgr = raw_frames[frame_idx]
+        font_px = st.slider("Preview font size (px)", min_value=6, max_value=16, value=9, step=1)
+        show_original = st.checkbox("Show original frame side-by-side", value=True)
+
+        if show_original:
+            left_col, right_col = st.columns([1, 2])
+            with left_col:
+                st.subheader("Original")
+                st.image(cv2.cvtColor(selected_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
+            with right_col:
+                st.subheader("ASCII Render")
+                st.markdown(frame_to_html(selected_ascii, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
+        else:
+            st.markdown(frame_to_html(selected_ascii, invert=invert, font_size_px=font_px), unsafe_allow_html=True)
+
+        with st.expander("Plain Text Output (copyable)"):
+            st.code(selected_ascii.to_plain_text(), language=None)
+
+    with tab_export:
+        st.subheader("Download ASCII Art")
+        exp_c1, exp_c2 = st.columns(2)
+
+        with exp_c1:
+            st.download_button(
+                label="Download Frame 1 as .TXT",
+                data=ascii_frames[0].to_plain_text().encode("utf-8"),
+                file_name="ascii_frame.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+
+            standalone_payload = frames_to_canvas_payload(ascii_frames, fps=playback_fps, invert=invert, aspect=aspect)
+            standalone_html = build_canvas_player_html(standalone_payload, height_px=640, standalone=True)
+            st.download_button(
+                label="Download Standalone .HTML Player",
+                data=standalone_html.encode("utf-8"),
+                file_name="ascii_player.html",
+                mime="text/html",
+                use_container_width=True,
+            )
+
+        with exp_c2:
+            if st.button("Generate Exportable .GIF", use_container_width=True):
+                with st.spinner("Rendering ASCII GIF..."):
+                    gif_bytes = export_ascii_gif(ascii_frames, fps=playback_fps, invert=invert, aspect=aspect)
+                st.session_state["exported_gif"] = gif_bytes
+                st.session_state["exported_gif_key"] = f"{source_key}:{len(ascii_frames)}:{width}:{color}:{invert}"
+
+            expected_gif_key = f"{source_key}:{len(ascii_frames)}:{width}:{color}:{invert}"
+            if (
+                "exported_gif" in st.session_state
+                and st.session_state.get("exported_gif_key") == expected_gif_key
+            ):
+                st.download_button(
+                    label="Download Rendered .GIF",
+                    data=st.session_state["exported_gif"],
+                    file_name="ascii_animation.gif",
+                    mime="image/gif",
+                    use_container_width=True,
+                )
+
+
+if __name__ == "__main__":
+    main()
