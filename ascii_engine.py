@@ -261,8 +261,8 @@ def build_canvas_player_html(payload: dict, height_px: int = 560, standalone: bo
     </label>
     <button id="btn-fs" style="padding:6px 10px;border-radius:7px;border:1px solid {border_col};background:transparent;color:{text_col};cursor:pointer;">Fullscreen</button>
   </div>
-  <div id="canvas-wrap" style="background:{bg};border:1px solid {border_col};border-radius:10px;padding:8px;display:flex;justify-content:center;align-items:center;overflow:auto;max-height:{max(260, height_px - 80)}px;">
-    <canvas id="ascii-canvas" style="display:block;max-width:100%;height:auto;"></canvas>
+  <div id="canvas-wrap" style="background:{bg};border:1px solid {border_col};border-radius:10px;padding:8px;overflow:auto;max-height:{max(260, height_px - 80)}px;text-align:center;">
+    <canvas id="ascii-canvas" style="display:block;margin:0 auto;max-width:100%;height:auto;"></canvas>
   </div>
 </div>
 <script>
